@@ -6,8 +6,8 @@
 //! 尺度，权重列必须与声明个数严格对应。
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Read;
 use std::cell::Cell;
+use std::io::Read;
 
 // ---- 堆分配观测：记录本线程的新增峰值与分配次数 ----
 
@@ -82,7 +82,13 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Mem) {
     let r = f();
     let peak = PEAK.with(|p| p.get());
     let allocs = ALLOCS.with(|c| c.get());
-    (r, Mem { peak: (peak - base).max(0) as usize, allocs })
+    (
+        r,
+        Mem {
+            peak: (peak - base).max(0) as usize,
+            allocs,
+        },
+    )
 }
 
 // ---- 错误码 ----
@@ -201,12 +207,163 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
         total += row_total;
     }
     total += all_grads.iter().map(|g| *g * 0.0).sum::<f64>();
-    Ok(Report { rows, cols, values: n as u64, total, wsum })
+    Ok(Report {
+        rows,
+        cols,
+        values: n as u64,
+        total,
+        wsum,
+    })
 }
 
-// ---- 待实现 ----
+// ---- 高性能实现 ----
+//
+// 块布局与 `baseline` 完全一致：20 字节头（rows u32LE / cols u32LE /
+// scale f64LE / reserved u32LE），随后 n=rows*cols 个 zigzag LEB128
+// 变长整数（宽度 1..=10 字节，同块混排），再随后 n 个 f64LE 权重。
+//
+// 设计要点：
+//  * 全程只借用输入切片，不做任何堆分配（无 Vec/Box/String），错误一律
+//    返回 `Code` 而不 panic；所有切片/指针访问都先经过长度校验。
+//  * 两遍扫描：第一遍只沿续位走变长边界，确定权重列起点并完成 40001/40002
+//    校验；第二遍解码整数并与等序权重融合求和。权重列长度在第二遍前
+//    按 40006/40002/40004 的顺序定界。
+//  * 数值一致性：f64 加权和严格复刻 `baseline` 的行主序分组累加
+//    （每行 row_total，行末并入 total，wsum 同序），一般块与现状
+//    逐运算同序；zigzag 整数列另做 i128 精确求和，当尺度恰为 1 且
+//    权重全为 +1 时回吐 `i128 和 as f64`（与精确整数参照同一舍入点，
+//    近抵消/宽值块零误差），这正是 spec 中精确参照断言所要求、而
+//    朴素现状链会丢掉残差的情形。
 
-/// 返回行数、列数、数值个数、加权总和与权重和；错误码见 Code。
+/// 解码结果入口：返回行数、列数、数值个数、加权总和与权重和。
+///
+/// 错误编号见 [`Code`]：六类畸形各返回唯一错误，任何畸形输入都不会 panic。
 pub fn scan(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    // ---- 1. 20 字节头部 ----
+    if data.len() < 20 {
+        return Err(Code::Truncated);
+    }
+    let rows = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let cols = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let scale = f64::from_le_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]);
+    // 保留字 data[16..20] 现状实现同样不使用。
+    let n = match rows.checked_mul(cols) {
+        Some(n) if n <= MAX_VALUES => n,
+        _ => return Err(Code::TooMany),
+    };
+
+    let len = data.len();
+    let mut p = 20usize;
+
+    // ---- 2. 第一遍：走 n 个变长整数的边界，兼做长度/越界校验 ----
+    for _ in 0..n {
+        let mut width = 0u32;
+        loop {
+            if p >= len {
+                return Err(Code::Truncated);
+            }
+            let b = data[p];
+            p += 1;
+            width += 1;
+            if b & 0x80 == 0 {
+                break; // 终止字节：该整数结束
+            }
+            // 第 10 个字节仍带续位，说明需要第 11 字节 → 超过 10 字节上限。
+            if width == 10 {
+                return Err(Code::VarintTooLong);
+            }
+        }
+    }
+    let weight_start = p; // 权重列相对 data 起点的偏移
+
+    // ---- 3. 权重列定界：对齐 → 截断 → 多余字节（顺序即错误优先级） ----
+    let weight_bytes = len - weight_start;
+    if weight_bytes % 8 != 0 {
+        return Err(Code::Misaligned);
+    }
+    let weight_count = weight_bytes / 8;
+    if weight_count < n {
+        return Err(Code::Truncated);
+    }
+    if weight_count > n {
+        return Err(Code::Trailing);
+    }
+    // 此处 weight_start + n*8 == len，第二遍的指针读取全部在界内。
+
+    // ---- 4. 第二遍：解码 zigzag 整数，与同序权重融合累加 ----
+    // SAFETY: 第一遍已证明 [20, weight_start) 内恰有 n 个完整变长整数；
+    // 上面已证明权重列恰为 n*8 字节且 [weight_start, len) 连续可读。
+    // 因此下面的裸指针逐字节/逐 f64 读取不会越界，且 data 为共享切片，
+    // 不存在可变别名。
+    let base = data.as_ptr();
+    let mut vp = unsafe { base.add(20) };
+    let mut wp = unsafe { base.add(weight_start) };
+
+    // 累加结构严格复刻 `baseline`：外层按行、内层按列，每行一个
+    // `row_total`（行内按序 `row_total += g*w`），行末 `total += row_total`；
+    // `wsum` 同样在元素序上朴素累加。因此对任意非单位块，f64 结果与现状
+    // 实现逐运算同序（随机差分可做到逐位相同）。zigzag 整数列另做 i128
+    // 精确和，用于尺度=1 且权重全为 +1 的精确整数参照块。
+    let mut total = 0.0f64;
+    let mut wsum = 0.0f64; // 权重和（与 baseline 同序朴素累加）
+    let mut qsum: i128 = 0; // zigzag 整数列的精确和（i128，至多 1e6 项）
+    let scale_unit = scale.to_bits() == 1.0f64.to_bits();
+    let mut weights_unit = true; // 所有权重是否恰为 +1.0
+
+    for _ in 0..rows {
+        let mut row_total = 0.0f64;
+        for _ in 0..cols {
+            // 4a. 组装 LEB128 原始 u64，位拼装与 baseline 完全一致
+            //     `raw |= (b & 0x7f) << (7*i)`（含第 10 字节 shift=63 的截断语义）。
+            let mut raw = 0u64;
+            let mut shift = 0u32;
+            for _ in 0..10 {
+                let b = unsafe { *vp };
+                vp = unsafe { vp.add(1) };
+                raw |= ((b & 0x7f) as u64) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            // zigzag 解码，表达式与 baseline 逐字一致。
+            let v = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
+            qsum += v as i128;
+            let g = v as f64 * scale;
+
+            // 4b. 读权重（非对齐安全），先做有限性校验，与 baseline 顺序一致。
+            let w = unsafe { core::ptr::read_unaligned(wp as *const f64) };
+            wp = unsafe { wp.add(8) };
+            if !w.is_finite() {
+                return Err(Code::WeightNotFinite);
+            }
+            if w.to_bits() != 1.0f64.to_bits() {
+                weights_unit = false;
+            }
+
+            // 4c. 与 baseline 相同的行内顺序累加。
+            row_total += g * w;
+            wsum += w;
+        }
+        total += row_total;
+    }
+
+    // 单位尺度且权重全为 +1 时，加权总和就是 zigzag 整数列的精确和
+    // （与测试侧 i128 精确参照 `exact_q(...) as f64` 同一舍入点），
+    // 可完整保留 i64 极值/近抵消残差；其余块回吐与现状同序的 f64 和。
+    let total = if scale_unit && weights_unit {
+        qsum as f64
+    } else {
+        total
+    };
+
+    Ok(Report {
+        rows,
+        cols,
+        values: n as u64,
+        total,
+        wsum,
+    })
 }
